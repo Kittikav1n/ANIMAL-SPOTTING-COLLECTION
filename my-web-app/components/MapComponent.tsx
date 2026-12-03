@@ -98,8 +98,20 @@ function getDistanceInMeters(
   return R * c;
 }
 
-const CLUSTER_DISTANCE_METERS = 100;
 const ZOOM_BREAKOUT_THRESHOLD = 18;
+
+function getClusterConfigByZoom(zoom: number): {
+  radiusMeters: number;
+  mergeAllCategories: boolean;
+} {
+  if (zoom <= 15) {
+    return { radiusMeters: 650, mergeAllCategories: true };
+  }
+  if (zoom === 16) {
+    return { radiusMeters: 280, mergeAllCategories: true };
+  }
+  return { radiusMeters: 120, mergeAllCategories: false };
+}
 
 interface SpotCluster {
   category: string;
@@ -109,12 +121,98 @@ interface SpotCluster {
   spots: SpotPinData[];
 }
 
+function getDominantAnimalInCluster(
+  spots: SpotPinData[],
+  animalPinMap?: Record<string, string>
+): { category: string; pinName?: string } {
+  const counts: Record<string, number> = {};
+  const fallbackPins: Record<string, string> = {};
+
+  spots.forEach((spot) => {
+    const rawCats = Array.isArray(spot.category)
+      ? spot.category
+      : spot.category
+      ? [spot.category]
+      : [];
+    const cats = rawCats.length > 0 ? rawCats : ["general"];
+
+    cats.forEach((cat, idx) => {
+      const normalized = cat.toLowerCase();
+      counts[normalized] = (counts[normalized] || 0) + 1;
+      if (idx === 0 && spot.pinName && !fallbackPins[normalized]) {
+        fallbackPins[normalized] = spot.pinName;
+      }
+    });
+  });
+
+  let dominantCategory = "general";
+  let maxCount = -1;
+
+  Object.entries(counts).forEach(([cat, count]) => {
+    if (count > maxCount) {
+      maxCount = count;
+      dominantCategory = cat;
+    }
+  });
+
+  return {
+    category: dominantCategory,
+    pinName:
+      animalPinMap?.[dominantCategory] ||
+      fallbackPins[dominantCategory] ||
+      spots[0]?.pinName,
+  };
+}
+
 function clusterSpotsByDistance(
   spots: SpotPinData[],
   radiusMeters: number,
+  mergeAllCategories: boolean,
   animalPinMap?: Record<string, string>
 ): SpotCluster[] {
   const clusters: SpotCluster[] = [];
+
+  if (mergeAllCategories) {
+    spots.forEach((spot) => {
+      if (Number.isNaN(spot.lat) || Number.isNaN(spot.lng)) return;
+
+      const matchingCluster = clusters.find(
+        (c) =>
+          getDistanceInMeters(c.centerLat, c.centerLng, spot.lat, spot.lng) <=
+          radiusMeters
+      );
+
+      if (matchingCluster) {
+        if (!matchingCluster.spots.some((s) => s.id === spot.id)) {
+          matchingCluster.spots.push(spot);
+        }
+        matchingCluster.centerLat =
+          matchingCluster.spots.reduce((sum, s) => sum + s.lat, 0) /
+          matchingCluster.spots.length;
+        matchingCluster.centerLng =
+          matchingCluster.spots.reduce((sum, s) => sum + s.lng, 0) /
+          matchingCluster.spots.length;
+
+        const dominant = getDominantAnimalInCluster(
+          matchingCluster.spots,
+          animalPinMap
+        );
+        matchingCluster.category = dominant.category;
+        matchingCluster.pinName = dominant.pinName;
+      } else {
+        const dominant = getDominantAnimalInCluster([spot], animalPinMap);
+        clusters.push({
+          category: dominant.category,
+          pinName: dominant.pinName,
+          centerLat: spot.lat,
+          centerLng: spot.lng,
+          spots: [spot],
+        });
+      }
+    });
+
+    return clusters;
+  }
 
   const categoryMap: { [cat: string]: SpotPinData[] } = {};
   spots.forEach((spot) => {
@@ -213,26 +311,29 @@ export default function MapComponent({
   const animalPinMapRef = useRef(animalPinMap);
   animalPinMapRef.current = animalPinMap;
 
-  const currentModeRef = useRef<"cluster" | "photo" | null>(null);
+  const lastRenderedZoomRef = useRef<number | null>(null);
   const updateMarkersRef = useRef<((force?: boolean) => void) | null>(null);
 
   const updateMarkers = (force = false) => {
     if (!mapRef.current || !spotsLayerRef.current) return;
 
-    const currentZoom = mapRef.current.getZoom();
+    const currentZoom = Math.round(mapRef.current.getZoom());
     const isZoomedIn = currentZoom >= ZOOM_BREAKOUT_THRESHOLD;
-    const targetMode = isZoomedIn ? "photo" : "cluster";
 
-    if (!force && currentModeRef.current === targetMode) return;
-    currentModeRef.current = targetMode;
+    if (!force && lastRenderedZoomRef.current === currentZoom) return;
+    lastRenderedZoomRef.current = currentZoom;
 
     spotsLayerRef.current.clearLayers();
     const currentSpots = spotsRef.current;
 
     if (!isZoomedIn) {
+      const { radiusMeters, mergeAllCategories } =
+        getClusterConfigByZoom(currentZoom);
+
       const clusters = clusterSpotsByDistance(
         currentSpots,
-        CLUSTER_DISTANCE_METERS,
+        radiusMeters,
+        mergeAllCategories,
         animalPinMapRef.current
       );
 
@@ -242,20 +343,25 @@ export default function MapComponent({
         const count = cluster.spots.length;
         const iconCode = cluster.pinName || "ph:question";
 
+        const isLargeCluster = mergeAllCategories && count > 2;
+        const pinSizeClass = isLargeCluster ? "size-13" : "size-11";
+        const iconSize = isLargeCluster ? 26 : 24;
+        const anchorOffset = isLargeCluster ? 26 : 22;
+
         const categoryIcon = L.divIcon({
           className: "category-cluster-pin",
           html: `
-            <div class="relative size-11 rounded-full bg-accent shadow-md flex items-center justify-center cursor-pointer transition-transform hover:scale-105 text-secondary">
-              <iconify-icon icon="${iconCode}" width="24" height="24"></iconify-icon>
+            <div class="relative ${pinSizeClass} rounded-full bg-accent shadow-md flex items-center justify-center cursor-pointer transition-transform hover:scale-105 text-secondary border-2 border-white">
+              <iconify-icon icon="${iconCode}" width="${iconSize}" height="${iconSize}"></iconify-icon>
               ${
                 count > 1
-                  ? `<span class="absolute -top-1 -right-1 bg-secondary text-secondary-foreground text-[10px] font-bold size-[18px] rounded-full flex items-center justify-center shadow-md select-none">${count}</span>`
+                  ? `<span class="absolute -top-1.5 -right-1.5 bg-secondary text-secondary-foreground text-[11px] font-bold min-w-[20px] h-[20px] px-1 rounded-full flex items-center justify-center shadow-md select-none">${count}</span>`
                   : ""
               }
             </div>
           `,
-          iconSize: [44, 44],
-          iconAnchor: [22, 22],
+          iconSize: [anchorOffset * 2, anchorOffset * 2],
+          iconAnchor: [anchorOffset, anchorOffset],
         });
 
         const marker = L.marker([cluster.centerLat, cluster.centerLng], {
@@ -263,9 +369,13 @@ export default function MapComponent({
         });
 
         marker.on("click", () => {
-          mapRef.current?.flyTo([cluster.centerLat, cluster.centerLng], 18, {
-            duration: 0.8,
+          const nextZoom =
+            currentZoom <= 15 ? 17 : Math.min(currentZoom + 1, 18);
+
+          mapRef.current?.flyTo([cluster.centerLat, cluster.centerLng], nextZoom, {
+            duration: 0.7,
           });
+
           onSelectCategoryRef.current?.(cluster.category);
           if (cluster.spots.length === 1) {
             onSelectSpotRef.current?.(cluster.spots[0]);
